@@ -37,7 +37,7 @@ from print_pdf_one_by_one import list_printers, print_single_page
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.5"
+APP_VERSION = "1.5.1"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 VIEWERS: Dict[str, Tuple[str, str]] = {

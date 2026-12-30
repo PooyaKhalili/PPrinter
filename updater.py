@@ -181,8 +181,16 @@ def apply_update_and_restart(downloaded_file: Path, asset_name: str) -> None:
     is_setup = "setup" in asset_name.lower()
     current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
 
+    # Strip PyInstaller environment variables so the newly launched .exe
+    # does NOT try to load DLLs from this exiting process's deleted _MEI folder.
+    clean_env = os.environ.copy()
+    for key in list(clean_env.keys()):
+        if key.startswith("_MEIPASS") or key.startswith("_PYI_"):
+            clean_env.pop(key, None)
+    clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
     if is_setup or current_exe is None:
-        subprocess.Popen([str(downloaded_file), "--silent"], close_fds=True)
+        subprocess.Popen([str(downloaded_file), "--silent"], env=clean_env, close_fds=True)
         return
 
     fd, bat_path = tempfile.mkstemp(prefix="pprinter_apply_", suffix=".bat")
@@ -190,19 +198,28 @@ def apply_update_and_restart(downloaded_file: Path, asset_name: str) -> None:
     bat = Path(bat_path)
     script = (
         "@echo off\r\n"
+        'set "_MEIPASS="\r\n'
+        'set "_MEIPASS2="\r\n'
+        'set "_PYI_APPLICATION_HOME_DIR="\r\n'
+        'set "_PYI_ARCHIVE_FILE="\r\n'
+        'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
+        'set "_PYI_SPLASH_IPC="\r\n'
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
         "timeout /t 2 /nobreak > nul\r\n"
-        f':loop\r\n'
+        ":waitloop\r\n"
         f'move /Y "{downloaded_file}" "{current_exe}" > nul 2>&1\r\n'
-        f'if errorlevel 1 (\r\n'
-        f'  timeout /t 1 /nobreak > nul\r\n'
-        f'  goto loop\r\n'
-        f')\r\n'
-        f'start "" "{current_exe}"\r\n'
-        f'del "%~f0"\r\n'
+        "if errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak > nul\r\n"
+        "  goto waitloop\r\n"
+        ")\r\n"
+        "timeout /t 1 /nobreak > nul\r\n"
+        f'start "" /D "{current_exe.parent}" "{current_exe}"\r\n'
+        'del "%~f0"\r\n'
     )
     bat.write_text(script, encoding="utf-8")
     subprocess.Popen(
         ["cmd", "/c", str(bat)],
+        env=clean_env,
         creationflags=0x08000000,  # CREATE_NO_WINDOW
         close_fds=True,
     )
