@@ -1,0 +1,7 @@
+pymupdf==1.28.2
+pywin32
+pillow
+customtkinter
+pystray
+uiautomation
+pyinstaller
