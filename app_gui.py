@@ -39,8 +39,13 @@ from print_pdf_one_by_one import list_printers, print_single_page
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.6"
+APP_VERSION = "1.6.1"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+INSTANCE_MUTEX_NAME = r"Local\PPrinter_SingleInstance_Mutex"
+SHOW_EVENT_NAME = r"Local\PPrinter_ShowEvent"
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+INFINITE = 0xFFFFFFFF
 
 VIEWERS: Dict[str, Tuple[str, str]] = {
     "chrome.exe": ("chrome", "Google Chrome"),
@@ -94,6 +99,37 @@ _kernel32.QueryFullProcessImageNameW.argtypes = [
     ctypes.POINTER(wintypes.DWORD),
 ]
 _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateEventW.restype = wintypes.HANDLE
+_kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.OpenEventW.restype = wintypes.HANDLE
+_kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+_kernel32.SetEvent.restype = wintypes.BOOL
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+
+def acquire_single_instance() -> Optional[Tuple[int, int]]:
+    """
+    Enforce a single running instance of PPrinter.
+    If another instance is already running (e.g., minimized in System Tray),
+    signal it to restore and bring itself to front, then return None.
+    Otherwise return (mutex_handle, show_event_handle).
+    """
+    mutex = _kernel32.CreateMutexW(None, False, INSTANCE_MUTEX_NAME)
+    if not mutex:
+        return None
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        _kernel32.CloseHandle(mutex)
+        ev = _kernel32.OpenEventW(EVENT_MODIFY_STATE, False, SHOW_EVENT_NAME)
+        if ev:
+            _kernel32.SetEvent(ev)
+            _kernel32.CloseHandle(ev)
+        return None
+    show_event = _kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+    return int(mutex), int(show_event) if show_event else 0
 
 
 def resource_path(filename: str) -> Path:
@@ -518,8 +554,17 @@ def detect_viewer_files(read_urls: bool = True) -> Dict[str, dict]:
 
 
 class PPrinterApp(ctk.CTk):
-    def __init__(self, start_minimized: bool = False) -> None:
+    def __init__(
+        self,
+        start_minimized: bool = False,
+        instance_mutex: Optional[int] = None,
+        show_event: Optional[int] = None,
+    ) -> None:
         super().__init__()
+
+        self._instance_mutex = instance_mutex
+        self._show_event = show_event
+        self._closing_app = False
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
@@ -596,6 +641,7 @@ class PPrinterApp(ctk.CTk):
                 break
 
         self._start_tray_icon()
+        self._start_show_listener()
         self._show_step(1)
 
         if start_minimized:
@@ -663,8 +709,38 @@ class PPrinterApp(ctk.CTk):
                 pass
             self._temp_pdf_path = None
 
+    def _start_show_listener(self) -> None:
+        """Listen (0% CPU kernel wait) for a second launch signaling us to restore."""
+        if not self._show_event:
+            return
+        ev = self._show_event
+
+        def waiter() -> None:
+            while not self._closing_app:
+                res = _kernel32.WaitForSingleObject(ev, INFINITE)
+                if self._closing_app:
+                    break
+                if res == 0:
+                    self.after(0, self._restore_from_tray)
+
+        threading.Thread(target=waiter, daemon=True).start()
+
     def _exit_app(self) -> None:
+        self._closing_app = True
         self._cancel_poll()
+        if self._show_event:
+            try:
+                _kernel32.SetEvent(self._show_event)
+                _kernel32.CloseHandle(self._show_event)
+            except Exception:
+                pass
+            self._show_event = None
+        if self._instance_mutex:
+            try:
+                _kernel32.CloseHandle(self._instance_mutex)
+            except Exception:
+                pass
+            self._instance_mutex = None
         if self._tray_icon is not None:
             try:
                 self._tray_icon.stop()
@@ -1871,6 +1947,14 @@ class PPrinterApp(ctk.CTk):
 
 
 if __name__ == "__main__":
+    handles = acquire_single_instance()
+    if handles is None:
+        sys.exit(0)
+    mutex_h, event_h = handles
     start_min = "--minimized" in sys.argv[1:]
-    app = PPrinterApp(start_minimized=start_min)
+    app = PPrinterApp(
+        start_minimized=start_min,
+        instance_mutex=mutex_h,
+        show_event=event_h,
+    )
     app.mainloop()

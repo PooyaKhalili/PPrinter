@@ -4,7 +4,7 @@ set "SRC=%~dp0"
 set "BUILD=%TEMP%\PPrinterBuild"
 set "DIST=%SRC%"
 
-echo [1/2] Building lean PPrinter.exe (v1.6)...
+echo [1/2] Building lean PPrinter.exe (v1.6.1)...
 python -m PyInstaller ^
   --noconfirm ^
   --clean ^
@@ -34,13 +34,13 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo.
-echo [2/2] Building PPrinter_Setup_v1.6.exe ...
+echo [2/2] Building PPrinter_Setup_v1.6.1.exe ...
 python -m PyInstaller ^
   --noconfirm ^
   --clean ^
   --onefile ^
   --windowed ^
-  --name PPrinter_Setup_v1.6 ^
+  --name PPrinter_Setup_v1.6.1 ^
   --icon "%SRC%pprinter.ico" ^
   --add-data "%DIST%PPrinter.exe;." ^
   --add-data "%SRC%pprinter.ico;." ^
@@ -58,5 +58,5 @@ if %ERRORLEVEL% NEQ 0 (
 echo.
 echo DONE:
 echo   App:       "%DIST%PPrinter.exe"
-echo   Installer: "%DIST%PPrinter_Setup_v1.6.exe"
+echo   Installer: "%DIST%PPrinter_Setup_v1.6.1.exe"
 pause
