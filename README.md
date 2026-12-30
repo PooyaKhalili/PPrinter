@@ -1,4 +1,4 @@
-# PPrinter v1.4
+# PPrinter v1.5
 
 **PPrinter** is a lightweight Windows desktop app for single-sheet manual PDF & HTML printing. It sends one page at a time as an independent print job and waits for `Enter` before printing the next sheet.
 
@@ -13,7 +13,7 @@
 
 ## Installation
 
-Download and run **`PPrinter_Setup_v1.4.exe`** from the Releases page (no Python or extra dependencies required).
+Download and run **`PPrinter_Setup_v1.5.exe`** from the Releases page (no Python or extra dependencies required).
 
 ## Build from Source
 

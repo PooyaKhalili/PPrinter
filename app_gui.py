@@ -37,7 +37,7 @@ from print_pdf_one_by_one import list_printers, print_single_page
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 VIEWERS: Dict[str, Tuple[str, str]] = {
@@ -1265,38 +1265,58 @@ class PPrinterApp(ctk.CTk):
 
         ctk.CTkLabel(f, text="مرحله دوم: تنظیمات چاپ", font=self.font_h2).pack(anchor="e", padx=20, pady=(18, 6))
 
-        self.step2_file_label = ctk.CTkLabel(
+        file_banner = ctk.CTkFrame(
             f,
-            text="",
-            font=self.font_body,
             corner_radius=8,
             fg_color=("#dcfce7", "#143d27"),
-            text_color=("#14532d", "#bbf7d0"),
-            height=38,
-            padx=12,
+            height=40,
         )
-        self.step2_file_label.pack(fill="x", padx=20, pady=(0, 14))
+        file_banner.pack(fill="x", padx=20, pady=(0, 14))
+        file_banner.pack_propagate(False)
+
+        self.step2_pages_badge = ctk.CTkLabel(
+            file_banner,
+            text="",
+            font=self.font_body,
+            text_color=("#14532d", "#bbf7d0"),
+        )
+        self.step2_pages_badge.pack(side="left", padx=14)
+
+        self.step2_file_label = ctk.CTkLabel(
+            file_banner,
+            text="",
+            font=self.font_body,
+            text_color=("#14532d", "#bbf7d0"),
+        )
+        self.step2_file_label.pack(side="right", padx=14)
 
         grid = ctk.CTkFrame(f, fg_color=("gray92", "gray18"), corner_radius=10)
         grid.pack(fill="x", padx=20, pady=(0, 12))
 
-        range_row = ctk.CTkFrame(grid, fg_color="transparent")
-        range_row.pack(fill="x", padx=16, pady=(14, 10))
+        label_w = 115
 
-        self.end_var = ctk.StringVar(value="1")
         self.start_var = ctk.StringVar(value="1")
+        self.end_var = ctk.StringVar(value="1")
         self.start_var.trace_add("write", lambda *_: self._update_page_preview())
         self.end_var.trace_add("write", lambda *_: self._update_page_preview())
 
-        ctk.CTkEntry(range_row, textvariable=self.end_var, width=80, justify="center").pack(side="right", padx=(6, 0))
-        ctk.CTkLabel(range_row, text="تا صفحه", font=self.font_body).pack(side="right", padx=(14, 6))
-        ctk.CTkEntry(range_row, textvariable=self.start_var, width=80, justify="center").pack(side="right", padx=(6, 0))
-        ctk.CTkLabel(range_row, text="از صفحه", font=self.font_body).pack(side="right", padx=(0, 6))
+        # Start page (separate row, label on right, input on left)
+        start_row = ctk.CTkFrame(grid, fg_color="transparent")
+        start_row.pack(fill="x", padx=16, pady=(14, 6))
+        ctk.CTkLabel(start_row, text="از صفحه", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
+        ctk.CTkEntry(start_row, textvariable=self.start_var, width=110, justify="center").pack(side="right")
 
+        # End page (separate row, label on right, input on left)
+        end_row = ctk.CTkFrame(grid, fg_color="transparent")
+        end_row.pack(fill="x", padx=16, pady=6)
+        ctk.CTkLabel(end_row, text="تا صفحه", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
+        ctk.CTkEntry(end_row, textvariable=self.end_var, width=110, justify="center").pack(side="right")
+
+        # Print mode
         mode_row = ctk.CTkFrame(grid, fg_color="transparent")
-        mode_row.pack(fill="x", padx=16, pady=8)
-
+        mode_row.pack(fill="x", padx=16, pady=6)
         self.mode_var = ctk.StringVar(value="همه صفحه‌ها")
+        ctk.CTkLabel(mode_row, text="حالت چاپ", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
         self.mode_menu = ctk.CTkOptionMenu(
             mode_row,
             variable=self.mode_var,
@@ -1307,16 +1327,16 @@ class PPrinterApp(ctk.CTk):
                 "صفحه‌های زوج معکوس",
             ],
             font=self.font_body,
-            width=240,
+            width=260,
             command=lambda _: self._update_page_preview(),
         )
         self.mode_menu.pack(side="right")
-        ctk.CTkLabel(mode_row, text="حالت چاپ", font=self.font_body).pack(side="right", padx=(0, 12))
 
+        # Printer
         printer_row = ctk.CTkFrame(grid, fg_color="transparent")
-        printer_row.pack(fill="x", padx=16, pady=8)
-
+        printer_row.pack(fill="x", padx=16, pady=6)
         self.printer_var = ctk.StringVar(value="")
+        ctk.CTkLabel(printer_row, text="انتخاب پرینتر", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
         self.printer_menu = ctk.CTkOptionMenu(
             printer_row,
             variable=self.printer_var,
@@ -1325,20 +1345,19 @@ class PPrinterApp(ctk.CTk):
             width=360,
         )
         self.printer_menu.pack(side="right")
-        ctk.CTkLabel(printer_row, text="انتخاب پرینتر", font=self.font_body).pack(side="right", padx=(0, 12))
 
+        # DPI
         dpi_row = ctk.CTkFrame(grid, fg_color="transparent")
-        dpi_row.pack(fill="x", padx=16, pady=(8, 14))
-
+        dpi_row.pack(fill="x", padx=16, pady=(6, 14))
         self.dpi_var = ctk.StringVar(value="300")
+        ctk.CTkLabel(dpi_row, text="کیفیت چاپ", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
         ctk.CTkOptionMenu(
             dpi_row,
             variable=self.dpi_var,
             values=["150", "200", "300", "600"],
             font=self.font_body,
-            width=120,
+            width=110,
         ).pack(side="right")
-        ctk.CTkLabel(dpi_row, text="کیفیت چاپ", font=self.font_body).pack(side="right", padx=(0, 12))
 
         self.preview_label = ctk.CTkLabel(f, text="", font=self.font_body, justify="right")
         self.preview_label.pack(anchor="e", padx=22, pady=(4, 14))
@@ -1372,7 +1391,8 @@ class PPrinterApp(ctk.CTk):
     def _populate_step2(self) -> None:
         if self.selected_pdf is None:
             return
-        self.step2_file_label.configure(text=f"{self.display_name}   —   {self.total_pages} صفحه")
+        self.step2_file_label.configure(text=self.display_name)
+        self.step2_pages_badge.configure(text=f"{self.total_pages} صفحه")
         self.start_var.set("1")
         self.end_var.set(str(self.total_pages))
 

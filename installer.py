@@ -20,7 +20,7 @@ import tkinter as tk
 APP_NAME = "PPrinter"
 LEGACY_NAME = "ManualPdfPrinter"
 APP_TITLE = "PPrinter - چاپگر تک‌به‌تک PDF"
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 PAYLOAD_NAME = "PPrinter.exe"
 ICON_NAME = "pprinter.ico"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
