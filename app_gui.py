@@ -41,12 +41,13 @@ from print_pdf_one_by_one import (
     get_printer_status,
     list_printers,
     parse_custom_pages,
+    print_pages_batch,
     print_single_page,
 )
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.7"
+APP_VERSION = "1.7.2"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 INSTANCE_MUTEX_NAME = r"Local\PPrinter_SingleInstance_Mutex"
 SHOW_EVENT_NAME = r"Local\PPrinter_ShowEvent"
@@ -1734,26 +1735,35 @@ class PPrinterApp(ctk.CTk):
             placeholder_text="1,3,5-8  (اختیاری)",
         ).pack(side="right")
 
-        # Print mode (normal vs smart duplex)
+        # Print mode (radio buttons — avoids Windows native Tk Menu reversing Persian word order)
         mode_row = ctk.CTkFrame(grid, fg_color="transparent")
-        mode_row.pack(fill="x", padx=16, pady=6)
+        mode_row.pack(fill="x", padx=16, pady=8)
         self.mode_var = ctk.StringVar(value="همه صفحه‌ها")
-        ctk.CTkLabel(mode_row, text="حالت چاپ", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
-        self.mode_menu = ctk.CTkOptionMenu(
-            mode_row,
-            variable=self.mode_var,
-            values=[
-                "همه صفحه‌ها",
-                "دو رو دستی هوشمند",
-                "فقط صفحه‌های فرد",
-                "فقط صفحه‌های زوج",
-                "صفحه‌های زوج معکوس",
-            ],
-            font=self.font_body,
-            width=260,
-            command=lambda _: self._update_page_preview(),
-        )
-        self.mode_menu.pack(side="right")
+        ctk.CTkLabel(mode_row, text="حالت چاپ", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0), anchor="n", pady=(4, 0))
+
+        mode_box = ctk.CTkFrame(mode_row, fg_color=("gray86", "gray22"), corner_radius=8)
+        mode_box.pack(side="right", fill="x", expand=False)
+
+        mode_choices = [
+            "همه صفحه‌ها",
+            "دو رو دستی هوشمند",
+            "فقط صفحه‌های فرد",
+            "فقط صفحه‌های زوج",
+            "صفحه‌های زوج معکوس",
+        ]
+        for idx, text in enumerate(mode_choices):
+            r = idx // 2
+            c = 1 - (idx % 2)  # place first option on right column (RTL)
+            ctk.CTkRadioButton(
+                mode_box,
+                text=text,
+                variable=self.mode_var,
+                value=text,
+                font=self.font_small,
+                radiobutton_width=16,
+                radiobutton_height=16,
+                command=self._update_page_preview,
+            ).grid(row=r, column=c, sticky="e", padx=12, pady=5)
 
         # Printer
         printer_row = ctk.CTkFrame(grid, fg_color="transparent")
@@ -1964,13 +1974,22 @@ class PPrinterApp(ctk.CTk):
         self.is_printing = False
 
         self.step3_progress.set(0)
-        self.step3_status.configure(
-            text=f"آماده ارسال اولین صفحه — شماره {pages[0]}",
-            fg_color=("#dbeafe", "#1e3a5f"),
-            text_color=("#1e3a8a", "#bfdbfe"),
-        )
+        if is_duplex:
+            odds = pages[:split_idx]
+            self.step3_status.configure(
+                text=f"دو رو هوشمند: آماده چاپ یکجای {len(odds)} صفحه فرد",
+                fg_color=("#dbeafe", "#1e3a5f"),
+                text_color=("#1e3a8a", "#bfdbfe"),
+            )
+            self.step3_next_btn.configure(text=f"چاپ یکجای صفحه‌های فرد ({len(odds)})", state="normal", fg_color="#1f7a4c")
+        else:
+            self.step3_status.configure(
+                text=f"آماده ارسال اولین صفحه — شماره {pages[0]}",
+                fg_color=("#dbeafe", "#1e3a5f"),
+                text_color=("#1e3a8a", "#bfdbfe"),
+            )
+            self.step3_next_btn.configure(text=f"چاپ صفحه {pages[0]}", state="normal", fg_color="#1f7a4c")
         self.step3_counter.configure(text=f"0 از {len(pages)} صفحه چاپ شده")
-        self.step3_next_btn.configure(text=f"چاپ صفحه {pages[0]}", state="normal", fg_color="#1f7a4c")
         self.step3_reprint_btn.configure(state="disabled")
         self._render_preview_page(pages[0])
         self._show_step(3)
@@ -2099,31 +2118,192 @@ class PPrinterApp(ctk.CTk):
         except Exception:
             self.preview_img_lbl.configure(image=None, text="خطا در نمایش پیش‌نمایش")
 
-    def _show_duplex_flip_dialog(self, next_page: int) -> None:
-        """Show a clear guided prompt between odd and even phases in Smart Duplex mode."""
-        messagebox.showinfo(
-            "مرحله دوم چاپ دو رو هوشمند",
-            "تمام صفحه‌های فرد (روی اول) ارسال شدند!\n\n"
-            "لطفاً دسته برگه‌های چاپ‌شده را همان‌طور بردارید، برعکس در سینی پرینتر قرار دهید "
-            "و دکمه OK را بزنید.\n\n"
-            f"صفحه بعدی برای چاپ: صفحه {next_page}",
+    def _show_duplex_flip_dialog(self, odd_pages: List[int], even_pages: List[int]) -> None:
+        """Show a clear, accurate step-by-step flip guide between odd and even batches."""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("راهنمای برگرداندن برگه‌ها")
+        dlg.geometry("500x360")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        self.update_idletasks()
+        x = self.winfo_x() + (self.winfo_width() - 500) // 2
+        y = self.winfo_y() + (self.winfo_height() - 360) // 2
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        ctk.CTkLabel(
+            dlg,
+            text="مرحله اول تمام شد — صفحه‌های فرد چاپ شدند",
+            font=self.font_h2,
+            text_color=("#1a7f37", "#4ade80"),
+        ).pack(pady=(16, 10))
+
+        steps_card = ctk.CTkFrame(dlg, fg_color=("gray92", "gray18"), corner_radius=10)
+        steps_card.pack(fill="x", padx=20, pady=(0, 10))
+
+        guide_lines = [
+            "1. صبر کنید تا تمام برگه‌های فرد از پرینتر خارج شوند.",
+            "2. دسته برگه‌ها را بدون به‌هم زدن ترتیبشان بردارید.",
+            "3. دسته را برعکس داخل سینی قرار دهید (روی چاپ‌شده به سمت پایین یا پشت به غلتک، مطابق جهت پرینتر شما).",
+        ]
+        for line in guide_lines:
+            ctk.CTkLabel(
+                steps_card,
+                text=line,
+                font=self.font_small,
+                anchor="e",
+                justify="right",
+                wraplength=430,
+            ).pack(fill="x", padx=14, pady=5)
+
+        if len(odd_pages) > len(even_pages):
+            last_odd = odd_pages[-1]
+            ctk.CTkLabel(
+                dlg,
+                text=f"توجه: تعداد صفحات فرد است — صفحه {last_odd} (آخرین برگه) را کنار بگذارید!",
+                font=self.font_small,
+                text_color=("#9a6700", "#fbbf24"),
+                wraplength=450,
+            ).pack(pady=(2, 6))
+
+        preview_order = "، ".join(map(str, even_pages[:10])) + (" ..." if len(even_pages) > 10 else "")
+        ctk.CTkLabel(
+            dlg,
+            text=f"ترتیب چاپ پشت برگه‌ها:  {preview_order}",
+            font=self.font_small,
+            text_color=("gray35", "gray70"),
+        ).pack(pady=(0, 14))
+
+        ctk.CTkButton(
+            dlg,
+            text="آماده‌ام — چاپ یکجای صفحه‌های زوج",
+            font=self.font_btn,
+            height=42,
+            width=280,
+            fg_color="#1f7a4c",
+            hover_color="#18603c",
+            command=lambda: (dlg.grab_release(), dlg.destroy()),
+        ).pack(pady=(0, 14))
+
+    def _send_next_page(self) -> None:
+        if self.is_printing or self.print_finished or self.print_index >= len(self.print_pages):
+            return
+        if self.duplex_active:
+            if self.print_index < self.duplex_split_index:
+                batch = self.print_pages[:self.duplex_split_index]
+                self._dispatch_batch_print(batch, phase="odd")
+            else:
+                batch = self.print_pages[self.duplex_split_index:]
+                self._dispatch_batch_print(batch, phase="even")
+            return
+        self._dispatch_print(self.print_pages[self.print_index], advance_on_success=True)
+
+    def _dispatch_batch_print(self, batch: List[int], phase: str) -> None:
+        if self.pdf_doc is None or self.selected_pdf is None or not batch:
+            return
+        self.is_printing = True
+        self.step3_next_btn.configure(state="disabled")
+        self.step3_reprint_btn.configure(state="disabled")
+        phase_label = "فرد" if phase == "odd" else "زوج"
+        self.step3_status.configure(
+            text=f"در حال ارسال یکجای {len(batch)} صفحه {phase_label}...",
+            fg_color=("#fef3c7", "#3d2f14"),
+            text_color=("#78350f", "#fde68a"),
         )
+
+        job_name = f"{Path(self.display_name).stem[:32]} - {phase.upper()} ({len(batch)}p)"
+        printer = self.selected_printer
+        dpi = self.selected_dpi
+        base_done = 0 if phase == "odd" else self.duplex_split_index
+        total_all = len(self.print_pages)
+
+        def progress_cb(done_in_batch: int, _batch_total: int, page_num: int) -> None:
+            overall = base_done + done_in_batch
+            self.after(
+                0,
+                lambda: (
+                    self.step3_progress.set(overall / total_all),
+                    self.step3_counter.configure(text=f"{overall} از {total_all} صفحه ارسال شده"),
+                    self._render_preview_page(page_num),
+                ),
+            )
+
+        def worker() -> None:
+            err: Optional[str] = None
+            try:
+                print_pages_batch(self.pdf_doc, batch, printer, dpi, job_name, progress_cb=progress_cb)
+            except Exception as exc:
+                err = str(exc)
+            self.after(0, lambda: self._on_batch_done(phase, len(batch), err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_batch_done(self, phase: str, count: int, error: Optional[str]) -> None:
+        self.is_printing = False
+        total = len(self.print_pages)
+
+        if error is not None:
+            self.step3_status.configure(
+                text="خطا در چاپ گروهی",
+                fg_color=("#fee2e2", "#3f1d1d"),
+                text_color=("#7f1d1d", "#fecaca"),
+            )
+            messagebox.showerror("خطا در چاپ", error)
+            self.step3_next_btn.configure(state="normal")
+            return
+
+        if phase == "odd":
+            self.print_index = self.duplex_split_index
+            self.step3_progress.set(self.print_index / total)
+            self.step3_counter.configure(text=f"{self.print_index} از {total} صفحه ارسال شده")
+            even_pages = self.print_pages[self.duplex_split_index:]
+            odd_pages = self.print_pages[:self.duplex_split_index]
+            if not even_pages:
+                self.print_finished = True
+                self.step3_status.configure(
+                    text="تمام صفحات با موفقیت ارسال شدند ✓",
+                    fg_color=("#dcfce7", "#143d27"),
+                    text_color=("#14532d", "#bbf7d0"),
+                )
+                self.step3_next_btn.configure(text="پایان یافت ✓", state="disabled")
+                return
+
+            self.step3_status.configure(
+                text="روی اول تمام شد — برگه‌ها را برعکس بگذارید و دکمه را بزنید",
+                fg_color=("#fef3c7", "#3d2f14"),
+                text_color=("#78350f", "#fde68a"),
+            )
+            self.step3_next_btn.configure(
+                text=f"چاپ یکجای صفحه‌های زوج ({len(even_pages)})",
+                state="normal",
+            )
+            self._render_preview_page(even_pages[0])
+            self.after(150, lambda: self._show_duplex_flip_dialog(odd_pages, even_pages))
+        else:
+            self.print_index = total
+            self.print_finished = True
+            self.step3_progress.set(1.0)
+            self.step3_counter.configure(text=f"{total} از {total} صفحه ارسال شده")
+            self.step3_status.configure(
+                text="چاپ دو رو هوشمند با موفقیت انجام شد ✓",
+                fg_color=("#dcfce7", "#143d27"),
+                text_color=("#14532d", "#bbf7d0"),
+            )
+            self.step3_next_btn.configure(text="پایان یافت ✓", state="disabled")
 
     def _on_enter_key(self, _event) -> None:
         if self.current_step == 3 and not self.is_printing and not self.print_finished:
             self._send_next_page()
 
     def _on_reprint_key(self, _event) -> None:
-        if self.current_step == 3 and not self.is_printing and self.print_index > 0:
+        if self.current_step == 3 and not self.is_printing and not self.duplex_active and self.print_index > 0:
             self._reprint_last_page()
 
-    def _send_next_page(self) -> None:
-        if self.is_printing or self.print_finished or self.print_index >= len(self.print_pages):
-            return
-        self._dispatch_print(self.print_pages[self.print_index], advance_on_success=True)
-
     def _reprint_last_page(self) -> None:
-        if self.is_printing or self.print_index == 0:
+        if self.is_printing or self.print_index == 0 or self.duplex_active:
+            return
+        if self.pdf_doc is None or self.selected_pdf is None:
             return
         self._dispatch_print(self.print_pages[self.print_index - 1], advance_on_success=False)
 
@@ -2187,27 +2367,12 @@ class PPrinterApp(ctk.CTk):
         else:
             next_p = self.print_pages[self.print_index]
             self._render_preview_page(next_p)
-            if (
-                advance
-                and self.duplex_active
-                and not self.duplex_prompt_shown
-                and self.print_index == self.duplex_split_index
-            ):
-                self.duplex_prompt_shown = True
-                self.step3_status.configure(
-                    text=f"روی اول تمام شد — برگه‌ها را برعکس بگذارید و صفحه {next_p} را بزنید",
-                    fg_color=("#fef3c7", "#3d2f14"),
-                    text_color=("#78350f", "#fde68a"),
-                )
-                self.step3_next_btn.configure(text=f"شروع زوج‌ها — صفحه {next_p}", state="normal")
-                self.after(150, lambda: self._show_duplex_flip_dialog(next_p))
-            else:
-                self.step3_status.configure(
-                    text=f"صفحه {page_num} ارسال شد — کاغذ را برگردانید و دکمه را بزنید",
-                    fg_color=("#dbeafe", "#1e3a5f"),
-                    text_color=("#1e3a8a", "#bfdbfe"),
-                )
-                self.step3_next_btn.configure(text=f"چاپ صفحه {next_p}", state="normal")
+            self.step3_status.configure(
+                text=f"صفحه {page_num} ارسال شد — کاغذ را برگردانید و دکمه را بزنید",
+                fg_color=("#dbeafe", "#1e3a5f"),
+                text_color=("#1e3a8a", "#bfdbfe"),
+            )
+            self.step3_next_btn.configure(text=f"چاپ صفحه {next_p}", state="normal")
 
 
 if __name__ == "__main__":

@@ -324,8 +324,20 @@ def print_single_page(
     job_prefix: str,
 ) -> None:
     """Render and send exactly one PDF page as its own Windows print job."""
-    page = doc.load_page(page_number - 1)
-    img = render_page_to_image(page, dpi=dpi)
+    print_pages_batch(doc, [page_number], printer_name, dpi, f"{job_prefix} - Page {page_number}")
+
+
+def print_pages_batch(
+    doc: pymupdf.Document,
+    page_numbers: List[int],
+    printer_name: str,
+    dpi: int,
+    job_name: str,
+    progress_cb=None,
+) -> None:
+    """Render and send a batch of PDF pages inside a single Windows print job."""
+    if not page_numbers:
+        return
 
     hdc = _gdi32.CreateDCW("WINSPOOL", printer_name, None, None)
     if not hdc:
@@ -335,16 +347,9 @@ def print_single_page(
         printable_w = _gdi32.GetDeviceCaps(hdc, win32con.HORZRES)
         printable_h = _gdi32.GetDeviceCaps(hdc, win32con.VERTRES)
 
-        # Auto-rotate image if page orientation does not match printer orientation
-        if (img.width > img.height) != (printable_w > printable_h):
-            img = img.rotate(90, expand=True)
-
-        rect = fit_rect(img.width, img.height, printable_w, printable_h)
-        dib = ImageWin.Dib(img)
-
         doc_info = _DOCINFOW()
         doc_info.cbSize = ctypes.sizeof(_DOCINFOW)
-        doc_info.lpszDocName = f"{job_prefix} - Page {page_number}"
+        doc_info.lpszDocName = job_name
         doc_info.lpszOutput = None
         doc_info.lpszDatatype = None
         doc_info.fwType = 0
@@ -352,11 +357,26 @@ def print_single_page(
         if _gdi32.StartDocW(hdc, ctypes.byref(doc_info)) <= 0:
             raise RuntimeError("شروع کار چاپ (StartDoc) ناموفق بود.")
         try:
-            if _gdi32.StartPage(hdc) <= 0:
-                raise RuntimeError("شروع صفحه چاپ (StartPage) ناموفق بود.")
-            dib.draw(int(hdc), rect)
-            if _gdi32.EndPage(hdc) <= 0:
-                raise RuntimeError("پایان صفحه چاپ (EndPage) ناموفق بود.")
+            total = len(page_numbers)
+            for idx, page_number in enumerate(page_numbers, start=1):
+                page = doc.load_page(page_number - 1)
+                img = render_page_to_image(page, dpi=dpi)
+
+                # Auto-rotate image if page orientation does not match printer orientation
+                if (img.width > img.height) != (printable_w > printable_h):
+                    img = img.rotate(90, expand=True)
+
+                rect = fit_rect(img.width, img.height, printable_w, printable_h)
+                dib = ImageWin.Dib(img)
+
+                if _gdi32.StartPage(hdc) <= 0:
+                    raise RuntimeError("شروع صفحه چاپ (StartPage) ناموفق بود.")
+                dib.draw(int(hdc), rect)
+                if _gdi32.EndPage(hdc) <= 0:
+                    raise RuntimeError("پایان صفحه چاپ (EndPage) ناموفق بود.")
+
+                if progress_cb is not None:
+                    progress_cb(idx, total, page_number)
         finally:
             _gdi32.EndDoc(hdc)
     finally:
