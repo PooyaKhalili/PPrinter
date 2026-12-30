@@ -35,11 +35,18 @@ import win32gui
 import win32process
 from PIL import Image
 
-from print_pdf_one_by_one import list_printers, print_single_page
+from print_pdf_one_by_one import (
+    cancel_printer_jobs,
+    get_printer_jobs,
+    get_printer_status,
+    list_printers,
+    parse_custom_pages,
+    print_single_page,
+)
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 INSTANCE_MUTEX_NAME = r"Local\PPrinter_SingleInstance_Mutex"
 SHOW_EVENT_NAME = r"Local\PPrinter_ShowEvent"
@@ -570,8 +577,8 @@ class PPrinterApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title(f"{APP_NAME} v{APP_VERSION}")
-        self.geometry("720x710")
-        self.minsize(660, 655)
+        self.geometry("860x720")
+        self.minsize(780, 660)
 
         self._set_window_icon()
 
@@ -593,8 +600,11 @@ class PPrinterApp(ctk.CTk):
 
         self.print_pages: List[int] = []
         self.print_index = 0
+        self.duplex_active = False
+        self.duplex_split_index = 0
+        self.duplex_prompt_shown = False
         self.selected_printer = ""
-        self.selected_dpi = 300
+        self.selected_dpi = 600
         self.is_printing = False
         self.is_converting = False
         self.is_scanning = False
@@ -603,6 +613,8 @@ class PPrinterApp(ctk.CTk):
         self.user_cleared_manual = False
         self.print_finished = False
         self._poll_job: Optional[str] = None
+        self._queue_poll_job: Optional[str] = None
+        self._preview_ctk_img: Optional[ctk.CTkImage] = None
         self._toast_hide_job: Optional[str] = None
         self._pending_update: Optional[dict] = None
         self._is_active_window = not start_minimized
@@ -688,6 +700,7 @@ class PPrinterApp(ctk.CTk):
         self._is_in_tray = True
         self._is_active_window = False
         self._cancel_poll()
+        self._cancel_queue_poll()
         self.withdraw()
 
     def _restore_from_tray(self) -> None:
@@ -728,6 +741,7 @@ class PPrinterApp(ctk.CTk):
     def _exit_app(self) -> None:
         self._closing_app = True
         self._cancel_poll()
+        self._cancel_queue_poll()
         if self._show_event:
             try:
                 _kernel32.SetEvent(self._show_event)
@@ -769,24 +783,98 @@ class PPrinterApp(ctk.CTk):
         except Exception:
             return False
 
+    def _can_poll_queue(self) -> bool:
+        try:
+            return (
+                not self._is_in_tray
+                and self.current_step == 3
+                and self._is_active_window
+                and self.state() == "normal"
+                and bool(self.selected_printer)
+            )
+        except Exception:
+            return False
+
+    def _cancel_queue_poll(self) -> None:
+        if self._queue_poll_job is not None:
+            try:
+                self.after_cancel(self._queue_poll_job)
+            except Exception:
+                pass
+            self._queue_poll_job = None
+
+    def _schedule_queue_poll(self) -> None:
+        self._cancel_queue_poll()
+        if self._can_poll_queue():
+            self._queue_poll_job = self.after(2500, self._refresh_queue_status)
+
+    def _refresh_queue_status(self) -> None:
+        if self.current_step != 3 or not self.selected_printer:
+            return
+        printer = self.selected_printer
+
+        def worker() -> None:
+            st = get_printer_status(printer)
+            self.after(0, lambda: self._apply_queue_status(st))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_queue_status(self, st: dict) -> None:
+        if self.current_step != 3:
+            return
+        state = st.get("state", "offline")
+        label = st.get("label", "وضعیت نامشخص")
+        if state == "ready":
+            self.queue_status_lbl.configure(
+                text=f"وضعیت پرینتر: {label}",
+                fg_color=("#dcfce7", "#143d27"),
+                text_color=("#14532d", "#bbf7d0"),
+            )
+        elif state == "printing":
+            self.queue_status_lbl.configure(
+                text=f"وضعیت پرینتر: {label}",
+                fg_color=("#dbeafe", "#1e3a5f"),
+                text_color=("#1e3a8a", "#bfdbfe"),
+            )
+        elif state == "error":
+            self.queue_status_lbl.configure(
+                text=f"هشدار پرینتر: {label}",
+                fg_color=("#fee2e2", "#3f1d1d"),
+                text_color=("#7f1d1d", "#fecaca"),
+            )
+        else:
+            self.queue_status_lbl.configure(
+                text=f"وضعیت پرینتر: {label}",
+                fg_color=("gray85", "gray26"),
+                text_color=("gray25", "gray80"),
+            )
+        self._schedule_queue_poll()
+
     def _on_focus_in(self, event) -> None:
         if event.widget is self and not self._is_in_tray:
             self._is_active_window = True
             if self.current_step == 1 and self.state() == "normal":
                 self._trigger_scan_async(reschedule=True)
+            elif self.current_step == 3 and self.state() == "normal":
+                self._refresh_queue_status()
 
     def _on_focus_out(self, event) -> None:
         if event.widget is self:
             self._is_active_window = False
             self._cancel_poll()
+            self._cancel_queue_poll()
 
     def _on_map(self, event) -> None:
-        if event.widget is self and self.current_step == 1 and self._is_active_window and not self._is_in_tray:
-            self._trigger_scan_async(reschedule=True)
+        if event.widget is self and self._is_active_window and not self._is_in_tray:
+            if self.current_step == 1:
+                self._trigger_scan_async(reschedule=True)
+            elif self.current_step == 3:
+                self._refresh_queue_status()
 
     def _on_unmap(self, event) -> None:
         if event.widget is self:
             self._cancel_poll()
+            self._cancel_queue_poll()
 
     # ---------- VS Code-style Bottom-Right Update Toast ----------
 
@@ -1073,16 +1161,19 @@ class PPrinterApp(ctk.CTk):
             frame.pack_forget()
 
         if step == 1:
+            self._cancel_queue_poll()
             self.step1_frame.pack(fill="both", expand=True)
             if self._can_poll():
                 self._schedule_poll()
         elif step == 2:
             self._cancel_poll()
+            self._cancel_queue_poll()
             self._populate_step2()
             self.step2_frame.pack(fill="both", expand=True)
         elif step == 3:
             self._cancel_poll()
             self.step3_frame.pack(fill="both", expand=True)
+            self._refresh_queue_status()
 
         self._update_step_badges()
 
@@ -1614,8 +1705,10 @@ class PPrinterApp(ctk.CTk):
 
         self.start_var = ctk.StringVar(value="1")
         self.end_var = ctk.StringVar(value="1")
+        self.custom_pages_var = ctk.StringVar(value="")
         self.start_var.trace_add("write", lambda *_: self._update_page_preview())
         self.end_var.trace_add("write", lambda *_: self._update_page_preview())
+        self.custom_pages_var.trace_add("write", lambda *_: self._update_page_preview())
 
         # Start page (separate row, label on right, input on left)
         start_row = ctk.CTkFrame(grid, fg_color="transparent")
@@ -1629,7 +1722,19 @@ class PPrinterApp(ctk.CTk):
         ctk.CTkLabel(end_row, text="تا صفحه", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
         ctk.CTkEntry(end_row, textvariable=self.end_var, width=110, justify="center").pack(side="right")
 
-        # Print mode
+        # Custom page selection (e.g. 1,3,5-8)
+        custom_row = ctk.CTkFrame(grid, fg_color="transparent")
+        custom_row.pack(fill="x", padx=16, pady=6)
+        ctk.CTkLabel(custom_row, text="صفحات دلخواه", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
+        ctk.CTkEntry(
+            custom_row,
+            textvariable=self.custom_pages_var,
+            width=260,
+            justify="left",
+            placeholder_text="1,3,5-8  (اختیاری)",
+        ).pack(side="right")
+
+        # Print mode (normal vs smart duplex)
         mode_row = ctk.CTkFrame(grid, fg_color="transparent")
         mode_row.pack(fill="x", padx=16, pady=6)
         self.mode_var = ctk.StringVar(value="همه صفحه‌ها")
@@ -1639,6 +1744,7 @@ class PPrinterApp(ctk.CTk):
             variable=self.mode_var,
             values=[
                 "همه صفحه‌ها",
+                "دو رو دستی هوشمند",
                 "فقط صفحه‌های فرد",
                 "فقط صفحه‌های زوج",
                 "صفحه‌های زوج معکوس",
@@ -1663,10 +1769,10 @@ class PPrinterApp(ctk.CTk):
         )
         self.printer_menu.pack(side="right")
 
-        # DPI
+        # DPI (default highest quality: 600)
         dpi_row = ctk.CTkFrame(grid, fg_color="transparent")
         dpi_row.pack(fill="x", padx=16, pady=(6, 14))
-        self.dpi_var = ctk.StringVar(value="300")
+        self.dpi_var = ctk.StringVar(value="600")
         ctk.CTkLabel(dpi_row, text="کیفیت چاپ", font=self.font_body, width=label_w, anchor="e").pack(side="right", padx=(12, 0))
         ctk.CTkOptionMenu(
             dpi_row,
@@ -1712,49 +1818,90 @@ class PPrinterApp(ctk.CTk):
         self.step2_pages_badge.configure(text=f"{self.total_pages} صفحه")
         self.start_var.set("1")
         self.end_var.set(str(self.total_pages))
+        self.custom_pages_var.set("")
+
+        prefs = updater.load_print_prefs()
+        valid_modes = [
+            "همه صفحه‌ها",
+            "دو رو دستی هوشمند",
+            "فقط صفحه‌های فرد",
+            "فقط صفحه‌های زوج",
+            "صفحه‌های زوج معکوس",
+        ]
+        if prefs["mode"] in valid_modes:
+            self.mode_var.set(prefs["mode"])
+        if prefs["dpi"] in ("150", "200", "300", "600"):
+            self.dpi_var.set(prefs["dpi"])
+        else:
+            self.dpi_var.set("600")
 
         printers, default_printer = list_printers()
         if printers:
             self.printer_menu.configure(values=printers)
-            self.printer_var.set(default_printer or printers[0])
+            if prefs["printer"] in printers:
+                self.printer_var.set(prefs["printer"])
+            else:
+                self.printer_var.set(default_printer or printers[0])
         else:
             self.printer_menu.configure(values=["پرینتری پیدا نشد"])
             self.printer_var.set("پرینتری پیدا نشد")
 
         self._update_page_preview()
 
-    def _compute_pages(self) -> Optional[List[int]]:
+    def _compute_pages(self) -> Optional[Tuple[List[int], bool, int]]:
+        """Return (pages_list, is_smart_duplex, duplex_split_index) or None if invalid."""
         if self.total_pages <= 0:
             return None
-        s_raw = self.start_var.get().strip()
-        e_raw = self.end_var.get().strip()
-        if not s_raw.isdigit() or not e_raw.isdigit():
-            return None
-        s, e = int(s_raw), int(e_raw)
-        if not (1 <= s <= e <= self.total_pages):
-            return None
 
-        pages = list(range(s, e + 1))
+        custom_raw = self.custom_pages_var.get().strip()
+        if custom_raw:
+            base_pages = parse_custom_pages(custom_raw, self.total_pages)
+            if base_pages is None:
+                return None
+        else:
+            s_raw = self.start_var.get().strip()
+            e_raw = self.end_var.get().strip()
+            if not s_raw.isdigit() or not e_raw.isdigit():
+                return None
+            s, e = int(s_raw), int(e_raw)
+            if not (1 <= s <= e <= self.total_pages):
+                return None
+            base_pages = list(range(s, e + 1))
+
         mode = self.mode_var.get()
+        if mode == "دو رو دستی هوشمند":
+            odds = [p for p in base_pages if p % 2 == 1]
+            evens = [p for p in base_pages if p % 2 == 0][::-1]
+            if not odds and not evens:
+                return ([], False, 0)
+            return (odds + evens, bool(odds and evens), len(odds))
         if "فرد" in mode:
-            pages = [p for p in pages if p % 2 == 1]
-        elif "معکوس" in mode:
-            pages = [p for p in pages if p % 2 == 0][::-1]
-        elif "زوج" in mode:
-            pages = [p for p in pages if p % 2 == 0]
-        return pages
+            return ([p for p in base_pages if p % 2 == 1], False, 0)
+        if "معکوس" in mode:
+            return ([p for p in base_pages if p % 2 == 0][::-1], False, 0)
+        if "زوج" in mode:
+            return ([p for p in base_pages if p % 2 == 0], False, 0)
+        return (base_pages, False, 0)
 
     def _update_page_preview(self) -> None:
-        pages = self._compute_pages()
-        if pages is None:
+        computed = self._compute_pages()
+        if computed is None:
             self.preview_label.configure(
-                text=f"لطفاً بازه معتبر بین 1 تا {self.total_pages} وارد کنید",
+                text=f"لطفاً بازه یا الگوی صفحات معتبر وارد کنید (1 تا {self.total_pages})",
                 text_color=("#cf222e", "#f87171"),
             )
-        elif not pages:
+            return
+        pages, is_duplex, split_idx = computed
+        if not pages:
             self.preview_label.configure(
                 text="با این فیلتر صفحه‌ای برای چاپ باقی نمی‌ماند",
                 text_color=("#9a6700", "#fbbf24"),
+            )
+        elif is_duplex:
+            evens_count = len(pages) - split_idx
+            self.preview_label.configure(
+                text=f"دو رو هوشمند: {split_idx} صفحه فرد و سپس {evens_count} صفحه زوج",
+                text_color=("#1a7f37", "#4ade80"),
             )
         else:
             self.preview_label.configure(
@@ -1762,19 +1909,55 @@ class PPrinterApp(ctk.CTk):
                 text_color=("#1a7f37", "#4ade80"),
             )
 
+    def _confirm_existing_jobs(self, printer: str, jobs: List[dict]) -> bool:
+        """
+        Ask user whether to cancel active print jobs on the same printer.
+        Returns True to proceed (after cancelling), False to abort starting this print.
+        """
+        count = len(jobs)
+        ans = messagebox.askyesno(
+            "چاپ قبلی در حال انجام است",
+            f"روی پرینتر «{printer}» تعداد {count} کار چاپ در صف یا در حال انجام است.\n\n"
+            "آیا پرینت‌های قبلی لغو شوند و این چاپ شروع شود؟\n"
+            "• بله = لغو پرینت‌های قبلی و شروع این چاپ\n"
+            "• خیر = انصراف تا پرینت قبلی تمام شود",
+        )
+        if not ans:
+            return False
+        cancelled, failed = cancel_printer_jobs(printer)
+        if failed > 0 and cancelled == 0:
+            messagebox.showwarning(
+                "خطا در لغو صف چاپ",
+                "امکان لغو خودکار برخی از کارهای قبلی وجود نداشت (ممکن است نیاز به دسترسی مدیر داشته باشد).",
+            )
+        return True
+
     def _start_printing_session(self) -> None:
-        pages = self._compute_pages()
-        if not pages:
-            messagebox.showwarning("تنظیمات نامعتبر", "لطفاً بازه صفحات معتبری انتخاب کنید.")
+        computed = self._compute_pages()
+        if not computed or not computed[0]:
+            messagebox.showwarning("تنظیمات نامعتبر", "لطفاً بازه یا الگوی صفحات معتبری انتخاب کنید.")
             return
 
+        pages, is_duplex, split_idx = computed
         printer = self.printer_var.get().strip()
         if not printer or printer == "پرینتری پیدا نشد":
             messagebox.showerror("خطا", "هیچ پرینتر فعالی روی ویندوز پیدا نشد.")
             return
 
+        # Check if there are previous print jobs on THIS same printer
+        existing_jobs = get_printer_jobs(printer)
+        if existing_jobs:
+            if not self._confirm_existing_jobs(printer, existing_jobs):
+                return
+
+        # Save user preferences for next launch
+        updater.save_print_prefs(printer, self.dpi_var.get(), self.mode_var.get())
+
         self.print_pages = pages
         self.print_index = 0
+        self.duplex_active = is_duplex
+        self.duplex_split_index = split_idx
+        self.duplex_prompt_shown = False
         self.selected_printer = printer
         self.selected_dpi = int(self.dpi_var.get())
         self.print_finished = False
@@ -1789,77 +1972,142 @@ class PPrinterApp(ctk.CTk):
         self.step3_counter.configure(text=f"0 از {len(pages)} صفحه چاپ شده")
         self.step3_next_btn.configure(text=f"چاپ صفحه {pages[0]}", state="normal", fg_color="#1f7a4c")
         self.step3_reprint_btn.configure(state="disabled")
+        self._render_preview_page(pages[0])
         self._show_step(3)
 
-    # ---------- Step 3: Manual Enter Printing ----------
+    # ---------- Step 3: Manual Enter Printing + Large Thumbnail + Live Queue ----------
 
     def _build_step3(self) -> None:
         f = self.step3_frame
 
-        ctk.CTkLabel(f, text="مرحله سوم: چاپ مرحله‌به‌مرحله", font=self.font_h2).pack(anchor="e", padx=20, pady=(18, 10))
+        # Two-column layout: Left = Large Preview Card, Right = Controls & Live Queue Status
+        body = ctk.CTkFrame(f, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=14)
 
-        self.step3_counter = ctk.CTkLabel(f, text="", font=self.font_h2)
-        self.step3_counter.pack(pady=(6, 6))
+        # Left preview panel (generous size so content is clearly readable)
+        preview_card = ctk.CTkFrame(body, width=320, fg_color=("gray92", "gray18"), corner_radius=12)
+        preview_card.pack(side="left", fill="y", padx=(0, 14))
+        preview_card.pack_propagate(False)
 
-        self.step3_progress = ctk.CTkProgressBar(f, width=560, height=16)
-        self.step3_progress.pack(pady=(0, 16))
+        self.preview_title_lbl = ctk.CTkLabel(preview_card, text="پیش‌نمایش صفحه", font=self.font_h2)
+        self.preview_title_lbl.pack(pady=(12, 8))
+
+        self.preview_img_lbl = ctk.CTkLabel(
+            preview_card,
+            text="بدون پیش‌نمایش",
+            font=self.font_small,
+            text_color=("gray45", "gray60"),
+        )
+        self.preview_img_lbl.pack(expand=True, padx=10, pady=(0, 12))
+
+        # Right controls panel
+        right = ctk.CTkFrame(body, fg_color="transparent")
+        right.pack(side="right", fill="both", expand=True)
+
+        ctk.CTkLabel(right, text="مرحله سوم: چاپ مرحله‌به‌مرحله", font=self.font_h2).pack(anchor="e", pady=(4, 10))
+
+        self.queue_status_lbl = ctk.CTkLabel(
+            right,
+            text="وضعیت پرینتر: در حال بررسی...",
+            font=self.font_small,
+            corner_radius=8,
+            height=34,
+            padx=12,
+        )
+        self.queue_status_lbl.pack(fill="x", pady=(0, 16))
+
+        self.step3_counter = ctk.CTkLabel(right, text="", font=self.font_h2)
+        self.step3_counter.pack(pady=(6, 8))
+
+        self.step3_progress = ctk.CTkProgressBar(right, height=16)
+        self.step3_progress.pack(fill="x", padx=8, pady=(0, 18))
         self.step3_progress.set(0)
 
         self.step3_status = ctk.CTkLabel(
-            f,
+            right,
             text="",
             font=self.font_body,
             corner_radius=10,
-            height=74,
-            wraplength=560,
-            padx=16,
+            height=82,
+            wraplength=420,
+            padx=14,
         )
-        self.step3_status.pack(fill="x", padx=24, pady=(0, 18))
+        self.step3_status.pack(fill="x", pady=(0, 22))
 
         self.step3_next_btn = ctk.CTkButton(
-            f,
+            right,
             text="چاپ صفحه بعدی",
             font=ctk.CTkFont(family=self.font_family, size=15, weight="bold"),
             height=54,
-            width=320,
+            width=280,
             fg_color="#1f7a4c",
             hover_color="#18603c",
             command=self._send_next_page,
         )
-        self.step3_next_btn.pack(pady=(4, 6))
+        self.step3_next_btn.pack(pady=(4, 8))
 
         ctk.CTkLabel(
-            f,
+            right,
             text="Enter = چاپ صفحه بعدی    |    R = چاپ مجدد صفحه قبلی",
             font=self.font_small,
             text_color=("gray45", "gray60"),
-        ).pack(pady=(0, 14))
+        ).pack(pady=(0, 18))
 
-        sub_btns = ctk.CTkFrame(f, fg_color="transparent")
-        sub_btns.pack(pady=(0, 16))
+        sub_btns = ctk.CTkFrame(right, fg_color="transparent")
+        sub_btns.pack(pady=(0, 10))
 
         self.step3_reprint_btn = ctk.CTkButton(
             sub_btns,
             text="چاپ مجدد صفحه قبلی",
             font=self.font_body,
             height=38,
-            width=190,
+            width=180,
             state="disabled",
             command=self._reprint_last_page,
         )
-        self.step3_reprint_btn.pack(side="left", padx=8)
+        self.step3_reprint_btn.pack(side="left", padx=6)
 
         ctk.CTkButton(
             sub_btns,
             text="توقف و بازگشت",
             font=self.font_body,
             height=38,
-            width=150,
+            width=140,
             fg_color=("gray75", "gray30"),
             hover_color=("gray65", "gray38"),
             text_color=("black", "white"),
             command=lambda: self._show_step(2),
-        ).pack(side="left", padx=8)
+        ).pack(side="left", padx=6)
+
+    def _render_preview_page(self, page_num: int) -> None:
+        """Render a crisp, clearly readable preview of page_num inside Step 3."""
+        if self.pdf_doc is None or not (1 <= page_num <= self.total_pages):
+            return
+        try:
+            page = self.pdf_doc.load_page(page_num - 1)
+            rect = page.rect
+            max_w, max_h = 290, 410
+            scale = min(max_w / max(rect.width, 1), max_h / max(rect.height, 1))
+            mat = pymupdf.Matrix(scale * 1.5, scale * 1.5)
+            pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
+            pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            disp_w = max(1, int(rect.width * scale))
+            disp_h = max(1, int(rect.height * scale))
+            self._preview_ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(disp_w, disp_h))
+            self.preview_img_lbl.configure(image=self._preview_ctk_img, text="")
+            self.preview_title_lbl.configure(text=f"پیش‌نمایش صفحه {page_num}")
+        except Exception:
+            self.preview_img_lbl.configure(image=None, text="خطا در نمایش پیش‌نمایش")
+
+    def _show_duplex_flip_dialog(self, next_page: int) -> None:
+        """Show a clear guided prompt between odd and even phases in Smart Duplex mode."""
+        messagebox.showinfo(
+            "مرحله دوم چاپ دو رو هوشمند",
+            "تمام صفحه‌های فرد (روی اول) ارسال شدند!\n\n"
+            "لطفاً دسته برگه‌های چاپ‌شده را همان‌طور بردارید، برعکس در سینی پرینتر قرار دهید "
+            "و دکمه OK را بزنید.\n\n"
+            f"صفحه بعدی برای چاپ: صفحه {next_page}",
+        )
 
     def _on_enter_key(self, _event) -> None:
         if self.current_step == 3 and not self.is_printing and not self.print_finished:
@@ -1938,12 +2186,28 @@ class PPrinterApp(ctk.CTk):
             self.step3_next_btn.configure(text="پایان یافت ✓", state="disabled")
         else:
             next_p = self.print_pages[self.print_index]
-            self.step3_status.configure(
-                text=f"صفحه {page_num} ارسال شد — کاغذ را برگردانید و دکمه را بزنید",
-                fg_color=("#dbeafe", "#1e3a5f"),
-                text_color=("#1e3a8a", "#bfdbfe"),
-            )
-            self.step3_next_btn.configure(text=f"چاپ صفحه {next_p}", state="normal")
+            self._render_preview_page(next_p)
+            if (
+                advance
+                and self.duplex_active
+                and not self.duplex_prompt_shown
+                and self.print_index == self.duplex_split_index
+            ):
+                self.duplex_prompt_shown = True
+                self.step3_status.configure(
+                    text=f"روی اول تمام شد — برگه‌ها را برعکس بگذارید و صفحه {next_p} را بزنید",
+                    fg_color=("#fef3c7", "#3d2f14"),
+                    text_color=("#78350f", "#fde68a"),
+                )
+                self.step3_next_btn.configure(text=f"شروع زوج‌ها — صفحه {next_p}", state="normal")
+                self.after(150, lambda: self._show_duplex_flip_dialog(next_p))
+            else:
+                self.step3_status.configure(
+                    text=f"صفحه {page_num} ارسال شد — کاغذ را برگردانید و دکمه را بزنید",
+                    fg_color=("#dbeafe", "#1e3a5f"),
+                    text_color=("#1e3a8a", "#bfdbfe"),
+                )
+                self.step3_next_btn.configure(text=f"چاپ صفحه {next_p}", state="normal")
 
 
 if __name__ == "__main__":

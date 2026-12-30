@@ -26,27 +26,62 @@ def get_config_path() -> Path:
     return cfg_dir / "updater.json"
 
 
-def load_github_repo() -> str:
-    """Load configured GitHub repository ('owner/repo') or default."""
+def _load_config_dict() -> dict:
     cfg_path = get_config_path()
     if cfg_path.is_file():
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-            repo = str(data.get("github_repo", "")).strip()
-            return repo or DEFAULT_GITHUB_REPO
+            if isinstance(data, dict):
+                return data
         except Exception:
             pass
-    return DEFAULT_GITHUB_REPO
+    return {}
+
+
+def _save_config_dict(data: dict) -> None:
+    cfg_path = get_config_path()
+    cfg_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def load_github_repo() -> str:
+    """Load configured GitHub repository ('owner/repo') or default."""
+    data = _load_config_dict()
+    repo = str(data.get("github_repo", "")).strip()
+    return repo or DEFAULT_GITHUB_REPO
 
 
 def save_github_repo(repo: str) -> None:
     """Persist GitHub repository ('owner/repo' or full GitHub URL)."""
-    cleaned = normalize_repo_slug(repo)
-    cfg_path = get_config_path()
-    cfg_path.write_text(
-        json.dumps({"github_repo": cleaned}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    data = _load_config_dict()
+    data["github_repo"] = normalize_repo_slug(repo)
+    _save_config_dict(data)
+
+
+def load_print_prefs() -> dict:
+    """Load saved print preferences with highest quality (600 DPI) default."""
+    data = _load_config_dict()
+    prefs = data.get("print_prefs")
+    if not isinstance(prefs, dict):
+        prefs = {}
+    return {
+        "printer": str(prefs.get("printer", "")).strip(),
+        "dpi": str(prefs.get("dpi", "600")).strip() or "600",
+        "mode": str(prefs.get("mode", "همه صفحه‌ها")).strip() or "همه صفحه‌ها",
+    }
+
+
+def save_print_prefs(printer: str, dpi: str, mode: str) -> None:
+    """Persist last-used print preferences without losing GitHub repo config."""
+    data = _load_config_dict()
+    data["print_prefs"] = {
+        "printer": printer.strip(),
+        "dpi": str(dpi).strip(),
+        "mode": mode.strip(),
+    }
+    _save_config_dict(data)
 
 
 def normalize_repo_slug(value: str) -> str:

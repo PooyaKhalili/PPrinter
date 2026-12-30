@@ -115,6 +115,131 @@ def list_printers() -> Tuple[List[str], Optional[str]]:
     return printers, default_printer
 
 
+def parse_custom_pages(spec: str, total_pages: int) -> Optional[List[int]]:
+    """
+    Parse custom page expression like '1,3,5-8' into a validated 1-indexed list.
+    Returns None if syntax is invalid or any page is out of [1, total_pages].
+    """
+    raw = spec.strip()
+    if not raw:
+        return []
+    result: List[int] = []
+    seen = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            return None
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) != 2:
+                return None
+            a_str, b_str = bounds[0].strip(), bounds[1].strip()
+            if not a_str.isdigit() or not b_str.isdigit():
+                return None
+            a, b = int(a_str), int(b_str)
+            if not (1 <= a <= total_pages and 1 <= b <= total_pages):
+                return None
+            step = 1 if a <= b else -1
+            for p in range(a, b + step, step):
+                if p not in seen:
+                    seen.add(p)
+                    result.append(p)
+        else:
+            if not token.isdigit():
+                return None
+            p = int(token)
+            if not (1 <= p <= total_pages):
+                return None
+            if p not in seen:
+                seen.add(p)
+                result.append(p)
+    return result
+
+
+def get_printer_jobs(printer_name: str) -> List[dict]:
+    """Return active/queued Windows spooler jobs for the given printer."""
+    hprinter = None
+    try:
+        hprinter = win32print.OpenPrinter(printer_name)
+        jobs = win32print.EnumJobs(hprinter, 0, -1, 1)
+        return list(jobs) if jobs else []
+    except Exception:
+        return []
+    finally:
+        if hprinter is not None:
+            try:
+                win32print.ClosePrinter(hprinter)
+            except Exception:
+                pass
+
+
+def cancel_printer_jobs(printer_name: str) -> Tuple[int, int]:
+    """
+    Attempt to cancel all queued/active jobs on the given printer.
+    Returns (cancelled_count, failed_count).
+    """
+    cancelled = 0
+    failed = 0
+    hprinter = None
+    try:
+        hprinter = win32print.OpenPrinter(printer_name)
+        jobs = win32print.EnumJobs(hprinter, 0, -1, 1)
+        for job in jobs or []:
+            job_id = job.get("JobId")
+            if job_id is None:
+                continue
+            try:
+                win32print.SetJob(hprinter, job_id, 0, None, win32print.JOB_CONTROL_DELETE)
+                cancelled += 1
+            except Exception:
+                failed += 1
+    except Exception:
+        return 0, 1
+    finally:
+        if hprinter is not None:
+            try:
+                win32print.ClosePrinter(hprinter)
+            except Exception:
+                pass
+    return cancelled, failed
+
+
+def get_printer_status(printer_name: str) -> dict:
+    """
+    Query live printer status and job count from Windows Spooler.
+    Returns dict with keys: state ('ready' | 'printing' | 'error' | 'offline'), label (Persian), jobs (int).
+    """
+    hprinter = None
+    try:
+        hprinter = win32print.OpenPrinter(printer_name)
+        info = win32print.GetPrinter(hprinter, 2)
+        status = int(info.get("Status", 0) or 0)
+        jobs = win32print.EnumJobs(hprinter, 0, -1, 1) or []
+        job_count = len(jobs)
+
+        if status & getattr(win32print, "PRINTER_STATUS_PAPER_JAM", 0x00000008):
+            return {"state": "error", "label": "گیر کردن کاغذ", "jobs": job_count}
+        if status & getattr(win32print, "PRINTER_STATUS_PAPER_OUT", 0x00000010):
+            return {"state": "error", "label": "کاغذ تمام شده است", "jobs": job_count}
+        if status & getattr(win32print, "PRINTER_STATUS_OFFLINE", 0x00000080):
+            return {"state": "offline", "label": "پرینتر آفلاین است", "jobs": job_count}
+        if status & getattr(win32print, "PRINTER_STATUS_ERROR", 0x00000002):
+            return {"state": "error", "label": "خطا در پرینتر", "jobs": job_count}
+        if status & getattr(win32print, "PRINTER_STATUS_PAUSED", 0x00000001):
+            return {"state": "error", "label": "پرینتر متوقف شده", "jobs": job_count}
+        if status & getattr(win32print, "PRINTER_STATUS_PRINTING", 0x00000400) or job_count > 0:
+            return {"state": "printing", "label": f"در حال چاپ ({job_count} کار در صف)", "jobs": job_count}
+        return {"state": "ready", "label": "آماده چاپ", "jobs": 0}
+    except Exception:
+        return {"state": "offline", "label": "وضعیت در دسترس نیست", "jobs": 0}
+    finally:
+        if hprinter is not None:
+            try:
+                win32print.ClosePrinter(hprinter)
+            except Exception:
+                pass
+
+
 def choose_printer() -> str:
     """Let the user choose a printer or accept the Windows default."""
     printers, default_printer = list_printers()
