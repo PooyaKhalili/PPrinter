@@ -20,7 +20,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 import winreg
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -37,7 +39,7 @@ from print_pdf_one_by_one import list_printers, print_single_page
 import updater
 
 APP_NAME = "PPrinter"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 VIEWERS: Dict[str, Tuple[str, str]] = {
@@ -56,6 +58,7 @@ VIEWER_ORDER: List[Tuple[str, str]] = [
 ]
 
 SUPPORTED_EXTS = (".pdf", ".html", ".htm")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".heic")
 PDF_NAME_RE = re.compile(r'([^\\/:\*\?"<>\|\r\n]+?\.pdf)\b', re.IGNORECASE)
 HEX_ANGLE_RE = re.compile(r"<([0-9A-Fa-f]{8,})>")
 TITLE_SUFFIXES = (
@@ -226,6 +229,86 @@ def url_to_local_supported_file(raw_url: str) -> Optional[Path]:
     return None
 
 
+def url_to_online_pdf_url(raw_url: str) -> Optional[str]:
+    """Return a normalized http(s) URL if it points to a PDF document."""
+    if not raw_url:
+        return None
+    url = raw_url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        # Chrome sometimes hides https:// in the address bar; only treat explicit schemes
+        # unless it clearly looks like a domain/path ending in .pdf
+        if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.*\.pdf(?:[?#].*)?$", url, re.IGNORECASE):
+            url = "https://" + url
+        else:
+            return None
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.path.lower().endswith(".pdf"):
+        # Strip fragment (#page=...) while keeping query string (auth tokens, etc.)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    return None
+
+
+def get_url_filename(url: str) -> str:
+    """Extract a readable filename from a PDF URL."""
+    parsed = urllib.parse.urlsplit(url)
+    name = urllib.parse.unquote(os.path.basename(parsed.path)) or "online_document.pdf"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    return name
+
+
+def download_online_pdf(
+    url: str,
+    cancel_event: threading.Event,
+    progress_cb=None,
+) -> Path:
+    """Download an online PDF to a temporary file with progress and cancellation support."""
+    fd, tmp_name = tempfile.mkstemp(prefix="pprinter_web_", suffix=".pdf")
+    os.close(fd)
+    dest = Path(tmp_name)
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/pdf,*/*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with dest.open("wb") as out:
+                while True:
+                    if cancel_event.is_set():
+                        raise RuntimeError("دانلود توسط کاربر لغو شد.")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
+
+        # Quick magic-byte check to catch HTML login walls
+        with dest.open("rb") as chk:
+            head = chk.read(5)
+        if head != b"%PDF-":
+            raise RuntimeError(
+                "لینک مستقیم PDF نیست یا نیاز به ورود به حساب دارد؛ لطفاً فایل را از مرورگر ذخیره کنید."
+            )
+        return dest
+    except Exception:
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
+        raise
 def read_browser_address_bar(hwnd: int) -> Optional[str]:
     """Read the active tab URL/path from a Chrome, Edge, or Firefox window via UI Automation."""
     try:
@@ -241,12 +324,16 @@ def read_browser_address_bar(hwnd: int) -> Optional[str]:
                         return val.strip()
                 except Exception:
                     continue
-        # Fallback: first EditControl whose value looks like a local file path
+        # Fallback: first EditControl whose value looks like a local file path or web PDF
         first_edit = ctrl.EditControl(searchDepth=10)
         if first_edit.Exists(0.05):
             try:
                 val = first_edit.GetValuePattern().Value
-                if val and (val.lower().startswith("file:") or re.match(r"^[a-zA-Z]:[\\/]", val)):
+                if val and (
+                    val.lower().startswith(("file:", "http://", "https://"))
+                    or re.match(r"^[a-zA-Z]:[\\/]", val)
+                    or ".pdf" in val.lower()
+                ):
                     return val.strip()
             except Exception:
                 pass
@@ -349,6 +436,7 @@ def detect_viewer_files(read_urls: bool = True) -> Dict[str, dict]:
             "file_name": None,
             "local_path": None,
             "source_url": None,
+            "online_url": None,
         }
         for key, label in VIEWER_ORDER
     }
@@ -401,6 +489,13 @@ def detect_viewer_files(read_urls: bool = True) -> Dict[str, dict]:
                         entry["file_found"] = True
                         entry["file_name"] = local_file.name
                         entry["local_path"] = local_file
+                        entry["source_url"] = url
+                        continue
+                    online_url = url_to_online_pdf_url(url)
+                    if online_url is not None:
+                        entry["file_found"] = True
+                        entry["file_name"] = get_url_filename(online_url)
+                        entry["online_url"] = online_url
                         entry["source_url"] = url
                         continue
 
@@ -458,6 +553,8 @@ class PPrinterApp(ctk.CTk):
         self.is_printing = False
         self.is_converting = False
         self.is_scanning = False
+        self.is_downloading_online = False
+        self._attempted_online_urls: set[str] = set()
         self.user_cleared_manual = False
         self.print_finished = False
         self._poll_job: Optional[str] = None
@@ -1005,7 +1102,7 @@ class PPrinterApp(ctk.CTk):
 
         ctk.CTkLabel(
             f,
-            text="پشتیبانی از فایل‌های PDF و HTML  •  بستن پنجره آن را کنار ساعت نگه می‌دارد",
+            text="فرمت‌های پشتیبانی‌شده: PDF و HTML  •  چاپ عکس فعلاً پشتیبانی نمی‌شود",
             font=self.font_small,
             text_color=("gray45", "gray60"),
         ).pack(anchor="e", padx=20, pady=(0, 10))
@@ -1047,6 +1144,8 @@ class PPrinterApp(ctk.CTk):
 
         any_found = False
         auto_path: Optional[Path] = None
+        auto_online_url: Optional[str] = None
+        auto_online_name: Optional[str] = None
         detected_name: Optional[str] = None
         detected_source: Optional[str] = None
 
@@ -1058,6 +1157,11 @@ class PPrinterApp(ctk.CTk):
                     auto_path = info["local_path"]
                     detected_name = info["file_name"]
                     detected_source = info["label"]
+                elif info.get("online_url") and auto_online_url is None:
+                    auto_online_url = info["online_url"]
+                    auto_online_name = info["file_name"]
+                    detected_name = info["file_name"]
+                    detected_source = info["label"]
                 elif detected_name is None:
                     detected_name = info["file_name"]
                     detected_source = info["label"]
@@ -1066,6 +1170,11 @@ class PPrinterApp(ctk.CTk):
                     status_lbl.configure(
                         text="انتخاب شد ✓",
                         text_color=("#1a7f37", "#4ade80"),
+                    )
+                elif info.get("online_url"):
+                    status_lbl.configure(
+                        text="لینک آنلاین شناسایی شد",
+                        text_color=("#1f6aa5", "#60a5fa"),
                     )
                 else:
                     status_lbl.configure(
@@ -1083,14 +1192,29 @@ class PPrinterApp(ctk.CTk):
                     text_color=("gray45", "gray60"),
                 )
 
-        # Auto-select the exact file from the browser address bar!
+        # 1. Auto-select exact local file from browser address bar
         if (
             auto_path is not None
             and not self.is_converting
+            and not self.is_downloading_online
             and not self.user_cleared_manual
             and auto_path != self.selected_source_path
         ):
             self._open_file_async(auto_path, from_auto=True)
+            if reschedule:
+                self._schedule_poll()
+            return
+
+        # 2. Auto-download online PDF from browser address bar with visible popup
+        if (
+            auto_online_url is not None
+            and not self.is_converting
+            and not self.is_downloading_online
+            and not self.user_cleared_manual
+            and auto_online_url not in self._attempted_online_urls
+        ):
+            self._attempted_online_urls.add(auto_online_url)
+            self._start_online_pdf_download(auto_online_url, auto_online_name or "document.pdf")
             if reschedule:
                 self._schedule_poll()
             return
@@ -1157,8 +1281,125 @@ class PPrinterApp(ctk.CTk):
             self.user_cleared_manual = True
             self._open_file_async(Path(path_str), from_auto=False)
 
+    def _start_online_pdf_download(self, url: str, file_name: str) -> None:
+        """Show a prominent modal popup while downloading and preparing an online PDF."""
+        self.is_downloading_online = True
+        cancel_event = threading.Event()
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("دانلود فایل آنلاین")
+        dlg.geometry("440x210")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        # Center dialog relative to main window
+        self.update_idletasks()
+        x = self.winfo_x() + (self.winfo_width() - 440) // 2
+        y = self.winfo_y() + (self.winfo_height() - 210) // 2
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        ctk.CTkLabel(
+            dlg,
+            text="در حال دانلود و آماده‌سازی فایل آنلاین",
+            font=self.font_h2,
+        ).pack(pady=(18, 6))
+
+        ctk.CTkLabel(
+            dlg,
+            text=file_name,
+            font=self.font_small,
+            text_color=("gray35", "gray70"),
+            wraplength=400,
+        ).pack(pady=(0, 12))
+
+        pbar = ctk.CTkProgressBar(dlg, width=380, height=12)
+        pbar.pack(pady=(0, 8))
+        pbar.set(0)
+
+        status_lbl = ctk.CTkLabel(dlg, text="لطفاً کمی صبر کنید...", font=self.font_small)
+        status_lbl.pack(pady=(0, 14))
+
+        def on_cancel() -> None:
+            cancel_event.set()
+            status_lbl.configure(text="در حال لغو...")
+
+        dlg.protocol("WM_DELETE_WINDOW", on_cancel)
+        ctk.CTkButton(
+            dlg,
+            text="لغو",
+            width=100,
+            height=30,
+            fg_color=("gray75", "gray30"),
+            hover_color=("gray65", "gray38"),
+            text_color=("black", "white"),
+            command=on_cancel,
+        ).pack()
+
+        def progress_cb(done: int, total: int) -> None:
+            if total > 0:
+                pct = min(1.0, done / total)
+                msg = f"دانلود شده: {int(pct * 100)}%"
+            else:
+                pct = 0.5
+                msg = f"دانلود شده: {done // 1024} KB"
+            self.after(0, lambda: (pbar.set(pct), status_lbl.configure(text=msg)) if dlg.winfo_exists() else None)
+
+        def finish(temp_pdf: Optional[Path], error: Optional[str]) -> None:
+            self.is_downloading_online = False
+            try:
+                if dlg.winfo_exists():
+                    dlg.grab_release()
+                    dlg.destroy()
+            except Exception:
+                pass
+
+            if error is not None or temp_pdf is None:
+                if not cancel_event.is_set():
+                    messagebox.showwarning(
+                        "خطا در دانلود فایل آنلاین",
+                        error or "امکان دانلود خودکار این فایل وجود نداشت. لطفاً آن را از مرورگر ذخیره کنید.",
+                    )
+                return
+
+            if self._load_pdf_file(temp_pdf, source_path=temp_pdf, is_temp=True, silent=False):
+                self.display_name = file_name
+                self.selected_source_path = None
+                self._refresh_step1_ready_state()
+
+        def worker() -> None:
+            temp_pdf: Optional[Path] = None
+            err: Optional[str] = None
+            try:
+                temp_pdf = download_online_pdf(url, cancel_event, progress_cb=progress_cb)
+                self.after(0, lambda: status_lbl.configure(text="در حال باز کردن فایل...") if dlg.winfo_exists() else None)
+            except Exception as exc:
+                err = str(exc)
+            self.after(0, lambda: finish(temp_pdf, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _warn_unsupported_format(self, path: Path) -> None:
+        ext = path.suffix.lower()
+        if ext in IMAGE_EXTS:
+            messagebox.showwarning(
+                "فرمت پشتیبانی نمی‌شود",
+                "چاپ مستقیم عکس فعلاً پشتیبانی نمی‌شود.\n"
+                "لطفاً فایل PDF یا HTML انتخاب کنید.",
+            )
+        else:
+            messagebox.showwarning(
+                "فرمت پشتیبانی نمی‌شود",
+                "این برنامه فقط از فایل‌های PDF و HTML پشتیبانی می‌کند.\n"
+                "چاپ عکس فعلاً پشتیبانی نمی‌شود.",
+            )
+
     def _open_file_async(self, path: Path, from_auto: bool = False) -> None:
         ext = path.suffix.lower()
+        if ext not in SUPPORTED_EXTS:
+            if not from_auto:
+                self._warn_unsupported_format(path)
+            return
         if ext in (".html", ".htm"):
             self.is_converting = True
             self.selected_source_path = path.resolve()
@@ -1211,7 +1452,7 @@ class PPrinterApp(ctk.CTk):
             text_color=("#14532d", "#bbf7d0"),
         )
         self.selected_pdf_label.configure(
-            text=str(self.selected_source_path or self.display_name),
+            text=str(self.selected_source_path) if self.selected_source_path else self.display_name,
             text_color=("#1a7f37", "#4ade80"),
         )
         self.step1_next_btn.configure(state="normal")

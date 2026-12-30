@@ -1,4 +1,4 @@
-# PPrinter v1.5.1
+# PPrinter v1.6
 
 **PPrinter** is a lightweight Windows desktop app for single-sheet manual PDF & HTML printing. It sends one page at a time as an independent print job and waits for `Enter` before printing the next sheet.
 
@@ -6,14 +6,15 @@
 
 - **Auto-detect from browser address bar:** Automatically reads the active tab path in **Google Chrome**, **Microsoft Edge**, and **Mozilla Firefox** via Windows UI Automation and selects local `.pdf` or `.html` files instantly.
 - **Adobe Acrobat Reader support:** Detects open PDFs in Acrobat Reader with hex-encoded title decoding.
-- **Direct HTML printing:** Converts local `.html` / `.htm` files silently via headless Edge/Chrome.
+- **Online PDF auto-download:** Detects online `.pdf` URLs opened in browsers and downloads them with a clear modal progress popup before loading.
+- **Supported formats:** `.pdf` and `.html`/`.htm` (images are not supported yet).
 - **Duplex-friendly print modes:** All pages, odd only, even only, or even reversed.
 - **System Tray & low footprint:** Minimizes to the tray on close (`X`) with `Exit` in the tray menu, starts minimized on Windows boot, and uses ~0% CPU when idle.
 - **Auto-updater (GitHub Releases):** Checks for updates in the background and shows a non-intrusive bottom-right toast with download progress. Also accessible manually from **Settings**.
 
 ## Installation
 
-Download and run **`PPrinter_Setup_v1.5.1.exe`** from the Releases page (no Python or extra dependencies required).
+Download and run **`PPrinter_Setup_v1.6.exe`** from the Releases page (no Python or extra dependencies required).
 
 ## Build from Source
 
