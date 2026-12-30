@@ -31,9 +31,9 @@ def load_github_repo() -> str:
     cfg_path = get_config_path()
     if cfg_path.is_file():
         try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             repo = str(data.get("github_repo", "")).strip()
-            return repo
+            return repo or DEFAULT_GITHUB_REPO
         except Exception:
             pass
     return DEFAULT_GITHUB_REPO
