@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-DEFAULT_GITHUB_REPO = ""  # e.g. "username/PPrinter"
+DEFAULT_GITHUB_REPO = "PooyaKhalili/PPrinter"
 
 
 def get_config_path() -> Path:
